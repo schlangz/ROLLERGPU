@@ -1,8 +1,13 @@
 #include "debug_overlay.h"
+#include "net_types.h"
+#if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
+#include "net_frontend_lobby.h"
+#include "net_rendezvous.h"
+#endif
 #include "types.h"
+#include "present_sdlrenderer.h"
 #if defined(IS_WASM)
 #include "nuklear_sdl_renderer.h"
-#include "present_sdlrenderer.h"
 #else
 #include "debug_overlay_shaders.h"
 #include "crt_filter.h"
@@ -57,6 +62,7 @@ struct DebugOverlay {
 #if defined(IS_WASM)
   NuklearSDLRenderer    *pSDLRenderer;
 #else
+  SDL_Texture           *pSDLTexture;
   SDL_GPUDevice         *pDevice;
 #endif
   SDL_Window            *pWindow;
@@ -451,6 +457,19 @@ DebugOverlay *debug_overlay_create(SDL_GPUDevice *pDevice, SDL_Window *pWindow) 
 #if !defined(IS_WASM)
   pOverlay->pPixels = calloc(1, OVERLAY_W * OVERLAY_H * OVERLAY_BPP);
 
+  if (!pDevice) {
+    pOverlay->pSDLTexture = SDL_CreateTexture(
+        ROLLERPresentSDLRendererGetRenderer(), SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_STREAMING, OVERLAY_W, OVERLAY_H);
+    if (!pOverlay->pSDLTexture) {
+      debug_overlay_destroy(pOverlay);
+      return NULL;
+    }
+    SDL_SetTextureBlendMode(pOverlay->pSDLTexture, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(pOverlay->pSDLTexture, SDL_SCALEMODE_LINEAR);
+    return pOverlay;
+  }
+
   SDL_GPUTextureCreateInfo ti = {0};
   ti.type   = SDL_GPU_TEXTURETYPE_2D;
   ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -525,8 +544,11 @@ void debug_overlay_destroy(DebugOverlay *pOverlay) {
 #else
   free(pOverlay->pAtlasPixels);
   free(pOverlay->pPixels);
-  SDL_ReleaseGPUTexture(pOverlay->pDevice, pOverlay->pTexture);
-  SDL_ReleaseGPUTransferBuffer(pOverlay->pDevice, pOverlay->pTransfer);
+  SDL_DestroyTexture(pOverlay->pSDLTexture);
+  if (pOverlay->pTexture)
+    SDL_ReleaseGPUTexture(pOverlay->pDevice, pOverlay->pTexture);
+  if (pOverlay->pTransfer)
+    SDL_ReleaseGPUTransferBuffer(pOverlay->pDevice, pOverlay->pTransfer);
   if (pOverlay->pPipeline)
     SDL_ReleaseGPUGraphicsPipeline(pOverlay->pDevice, pOverlay->pPipeline);
   if (pOverlay->pSampler)
@@ -938,6 +960,79 @@ static void DrawDebugPanel(DebugOverlay *pOverlay) {
   if (nk_begin(pCtx, "General",
                nk_rect(PANEL_MARGIN, PANEL_Y, iGeneralW, PANEL_H),
                NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+    static int iNetworkPage;
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    nk_checkbox_label(pCtx, "Network statistics", &iNetworkPage);
+    if (iNetworkPage) {
+      char szStat[160];
+#define NET_STAT(...) do { snprintf(szStat, sizeof(szStat), __VA_ARGS__); nk_label(pCtx, szStat, NK_TEXT_LEFT); } while (0)
+      NET_STAT("RTT %.1f ms  jitter %.1f ms  loss %d%%", g_netStats.fRttMs, g_netStats.fJitterMs, g_netStats.iLossPercent);
+      NET_STAT("Snapshot %d ms old%s", g_netStats.iSnapshotAgeMs, g_netStats.iStalled ? " (stalled)" : "");
+      NET_STAT("Corrections %d  magnitude %.3f", g_netStats.iCorrectionCount, g_netStats.fCorrectionMagnitude);
+      NET_STAT("Deferred %d  ramp corrections %d", g_netStats.iDeferredCorrections, g_netStats.iRampCorrections);
+      NET_STAT("Replay depth %d  total ticks %d", g_netStats.iReplayDepth, g_netStats.iReplayTicksTotal);
+      NET_STAT("Replay cost %.3f ms  worst %.3f ms", g_netStats.fReplayMsTotal, g_netStats.fReplayMsWorst);
+      NET_STAT("Prediction %s  transitions %d", g_netStats.iPredictionMode == NET_PREDICT_DELAYED ? "delayed" : "full", g_netStats.iPredictionTransitions);
+      NET_STAT("Time delayed %.1f s", g_netStats.uiTimeDegradedMs / 1000.0);
+      NET_STAT("In %d B/s  out %d B/s", g_netStats.iBytesInPerSec, g_netStats.iBytesOutPerSec);
+#undef NET_STAT
+    } else {
+#if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
+    {
+      static const char *apszServerTypes[] = {
+        "Public", "LAN", "Legacy (LAN)"
+      };
+      const int iLegacyServerType = 2;
+      int iServerType = net_mode == NET_MODE_LEGACY ? iLegacyServerType :
+                        (int)NetFrontendServerType();
+      int bNetworkActive = network_on || NetFrontendIsOpen();
+      nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
+      nk_label(pCtx, "Server type", NK_TEXT_LEFT);
+      if (bNetworkActive)
+        nk_widget_disable_begin(pCtx);
+      int iNewServerType = nk_combo(pCtx, apszServerTypes, NK_LEN(apszServerTypes),
+          iServerType, COMBO_ITEM_H, nk_vec2(COMBO_W, 9999));
+      if (bNetworkActive)
+        nk_widget_disable_end(pCtx);
+      if (!bNetworkActive && iNewServerType != iServerType) {
+        if (iNewServerType == iLegacyServerType) {
+          if (NetFrontendSetMode(NET_MODE_LEGACY))
+            InputSaveConfig();
+        } else if ((iNewServerType == NET_SERVER_PUBLIC ||
+                    iNewServerType == NET_SERVER_LAN) &&
+                   NetFrontendSetServerType((eNetServerType)iNewServerType) &&
+                   NetFrontendSetMode(NET_MODE_MODERN)) {
+          InputSaveConfig();
+        }
+      }
+    }
+    {
+      static char szRendezvous[320];
+      static int iLength, iInvalid;
+      static nk_flags uiLastEdit;
+      if (!(uiLastEdit & NK_EDIT_ACTIVE)) {
+        snprintf(szRendezvous, sizeof(szRendezvous), "%s", NetFrontendRendezvous());
+        iLength = (int)strlen(szRendezvous);
+      }
+      nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+      nk_label(pCtx, "Rendezvous server", NK_TEXT_LEFT);
+      uiLastEdit = nk_edit_string(pCtx,
+          NK_EDIT_FIELD | NK_EDIT_SIG_ENTER | NK_EDIT_AUTO_SELECT,
+          szRendezvous, &iLength, sizeof(szRendezvous) - 1, nk_filter_ascii);
+      if (uiLastEdit & (NK_EDIT_DEACTIVATED | NK_EDIT_COMMITED)) {
+        szRendezvous[iLength] = 0;
+        iInvalid = !NetFrontendSetRendezvous(szRendezvous, NET_RVZ_DEFAULT_PORT);
+        if (!iInvalid)
+          InputSaveConfig();
+      }
+      if (iInvalid)
+        nk_label(pCtx, "Enter a hostname or IP, optionally :port", NK_TEXT_LEFT);
+      else if (NetFrontendIsOpen())
+        nk_label(pCtx, "Changes apply when you next host or browse", NK_TEXT_LEFT);
+      else if (NetFrontendServerType() == NET_SERVER_LAN)
+        nk_label(pCtx, "LAN bypasses the rendezvous server", NK_TEXT_LEFT);
+    }
+#endif
 #if defined(IS_WASM)
     static const char *apszMusic[] = { "MIDI (OPL3)", "CD" };
     int iMusicSel = (MusicCD != 0) ? 1 : 0;
@@ -1082,6 +1177,7 @@ static void DrawDebugPanel(DebugOverlay *pOverlay) {
       }
     }
 #endif
+    }
   }
   nk_end(pCtx);
 
@@ -1089,6 +1185,14 @@ static void DrawDebugPanel(DebugOverlay *pOverlay) {
   if (nk_begin(pCtx, "Graphics",
                nk_rect(GRAPHICS_PANEL_X, PANEL_Y, PANEL_COLUMN_W, PANEL_H),
                NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+    int bFullscreenOnBoot = (int)g_bFullscreenOnBoot;
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    if (nk_checkbox_label(pCtx, "Fullscreen on boot", &bFullscreenOnBoot)) {
+      g_bFullscreenOnBoot = (bool)bFullscreenOnBoot;
+      InputSaveConfig();
+    }
+#endif
     {
       static const char *apszCRTFilterModes[] = { "Off", "VGA", "Hyllian" };
       nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
@@ -1492,7 +1596,7 @@ static void DrawDebugPanel(DebugOverlay *pOverlay) {
       if (nk_checkbox_label(pCtx, "Reset graphics", &bReset) && bReset) {
         g_fRenderScale    = 1.0f;  g_iAntiAliasing   = 0;
         g_iAnisotropyLevel= 3;     g_iTextureFilter  = 0;
-        g_bTrilinear      = false; g_fLodBias        = 0.0f;
+        g_bTrilinear      = true;  g_fLodBias        = -4.0f;
         g_fFogStart       = 0.0f;  g_fFogDensity     = 0.0f;
         g_uFogColor       = 0xB3BFCCu;
         g_fFovMultiplier  = 1.0f;  g_fVigStrength    = 0.0f;
@@ -1603,11 +1707,23 @@ void debug_overlay_render(DebugOverlay *pOverlay,
     RenderCommands(pOverlay);
     if (bShowLabels) DrawSurfaceLabels(pOverlay);
     else             DrawSurfaceOutline(pOverlay);
-    UploadAndBlit(pOverlay, pCmdBuf);
+    if (pOverlay->pDevice)
+      UploadAndBlit(pOverlay, pCmdBuf);
+    else
+      SDL_UpdateTexture(pOverlay->pSDLTexture, NULL, pOverlay->pPixels,
+                        OVERLAY_W * OVERLAY_BPP);
   } else {
     nk_clear(pCtx);
   }
 
+  if (!pOverlay->pDevice) {
+    SDL_FRect dstRect;
+    ROLLERGetPresentViewport(uiSwapchainW, uiSwapchainH, OVERLAY_ASPECT, &viewport);
+    dstRect = (SDL_FRect){ viewport.x, viewport.y, viewport.w, viewport.h };
+    SDL_RenderTexture(ROLLERPresentSDLRendererGetRenderer(),
+                       pOverlay->pSDLTexture, NULL, &dstRect);
+    return;
+  }
   if (!pOverlay->pPipeline || !pOverlay->pSampler) return;
 
   SDL_GPUColorTargetInfo ct = {0};

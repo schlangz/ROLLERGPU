@@ -59,6 +59,9 @@ extern bool  g_bChaseLookRightDown; /* debug free-look (view.c): RMB currently h
 extern float g_fChaseLookAccumX; /* debug free-look: accumulated raw xrel since last consumed */
 extern float g_fChaseLookAccumY; /* debug free-look: accumulated raw yrel since last consumed */
 extern bool  g_bKeepWindowSize; /* persist window size to ROLLER.INI */
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+extern bool  g_bFullscreenOnBoot;
+#endif
 extern bool g_bRepeat;
 extern int g_iNumTracks;
 extern int g_iCurrentSong;
@@ -71,7 +74,12 @@ extern int  g_iFpsBackground;      /* background FPS cap: 0=off, else the target
 
 // GPU device accessors
 SDL_GPUDevice *ROLLERGetGPUDevice(void);
+/* Called at frame boundaries, outside debug_overlay_render. */
+bool ROLLEREnsureGPUDevice(void);
+struct GameRenderer;
+void ROLLERApplyGameRenderSettings(struct GameRenderer *pRenderer);
 SDL_Window *ROLLERGetWindow(void);
+void ToggleFullscreen(void);
 
 // Debug overlay accessor
 struct DebugOverlay;
@@ -116,6 +124,8 @@ void ROLLERsrand(unsigned int uiSeed);
 int ROLLERrandRaw(void);
 int ROLLERrand();
 uint32 ROLLERrandStateGet(void);
+uint64 ROLLERrandDrawCountGet(void);
+void ROLLERrandDrawCountSet(uint64 ullCount);
 void ROLLERrandStateSet(uint32 uiState);
 Uint64 SDLTickTimerCallback(void *userdata, SDL_TimerID timerID, Uint64 interval);
 Uint64 SDLS7TimerCallback(void *userdata, SDL_TimerID timerID, Uint64 interval);
