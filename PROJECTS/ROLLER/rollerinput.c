@@ -1,4 +1,8 @@
 #include "rollerinput.h"
+#include "net_types.h"
+#if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
+#include "net_frontend_lobby.h"
+#endif
 #include "3d.h"
 #include "phone_ui.h"
 #if defined(IS_ANDROID) || defined(IS_WASM)
@@ -1462,6 +1466,16 @@ void InputHandleEvent(const SDL_Event *pEvent)
       pEvent->type == SDL_EVENT_GAMEPAD_REMOVED) {
     InputRequestDeviceRefresh();
   }
+}
+
+//-------------------------------------------------------------------------------------------------
+
+void InputHandleAppResume(void)
+{
+#if defined(IS_ANDROID) || defined(IS_WASM)
+  if (ROLLERPhoneUIActive())
+    InputPhoneShutdown();
+#endif
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -3282,6 +3296,20 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     return 1;
   }
 
+  if (InputStringEqualsNoCase(szName, "ShiftTextureIds")) {
+    g_bShiftTextureIds = InputStringEqualsNoCase(szValue, "On") ||
+                         InputStringEqualsNoCase(szValue, "1")  ||
+                         InputStringEqualsNoCase(szValue, "True");
+    return 1;
+  }
+
+  if (InputStringEqualsNoCase(szName, "MuteWhenMinimized")) {
+    g_bMuteWhenMinimized = InputStringEqualsNoCase(szValue, "On") ||
+                           InputStringEqualsNoCase(szValue, "1")  ||
+                           InputStringEqualsNoCase(szValue, "True");
+    return 1;
+  }
+
   if (InputStringEqualsNoCase(szName, "ShowCarOnExplosion")) {
     g_bShowCarOnExplosion = InputStringEqualsNoCase(szValue, "On") ||
                             InputStringEqualsNoCase(szValue, "1")  ||
@@ -3407,6 +3435,15 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
       g_iAntiAliasing = 0;
     return 1;
   }
+
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+  if (InputStringEqualsNoCase(szName, "FullscreenOnBoot")) {
+    if (!InputParseBoolSetting(szValue, &bValue))
+      return 0;
+    g_bFullscreenOnBoot = bValue;
+    return 1;
+  }
+#endif
 
   if (InputStringEqualsNoCase(szName, "KeepWindowSize")) {
     if (!InputParseBoolSetting(szValue, &bValue))
@@ -3566,6 +3603,13 @@ static void InputApplyWindowConfig(void)
     SDL_SetWindowSize(pWin, g_iSavedWindowWidth, g_iSavedWindowHeight);
     SDL_SetWindowPosition(pWin, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
   }
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+  if (g_bFullscreenOnBoot && !(SDL_GetWindowFlags(pWin) & SDL_WINDOW_FULLSCREEN)) {
+    /* Finish any pending resize before ToggleFullscreen saves the windowed size. */
+    SDL_SyncWindow(pWin);
+    ToggleFullscreen();
+  }
+#endif
   SDL_ShowWindow(pWin);
 }
 
@@ -3636,6 +3680,24 @@ int InputLoadConfig(void)
     szText = InputTrim(szText);
     szValue = InputTrim(szEquals + 1);
 
+#if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
+    if (InputStringEqualsNoCase(szText, "ServerType")) {
+      if (InputStringEqualsNoCase(szValue, "Public")) {
+        NetFrontendSetServerType(NET_SERVER_PUBLIC);
+        NetFrontendSetMode(NET_MODE_MODERN);
+      } else if (InputStringEqualsNoCase(szValue, "LAN")) {
+        NetFrontendSetServerType(NET_SERVER_LAN);
+        NetFrontendSetMode(NET_MODE_MODERN);
+      } else if (InputStringEqualsNoCase(szValue, "Legacy")) {
+        NetFrontendSetMode(NET_MODE_LEGACY);
+      }
+      continue;
+    }
+    if (InputStringEqualsNoCase(szText, "RendezvousServer")) {
+      NetFrontendLoadRendezvous(szValue);
+      continue;
+    }
+#endif
     if (InputStringEqualsNoCase(szText, "SelectedTrackType")) {
       InputCopyString(szCommunityTrackType, sizeof(szCommunityTrackType),
                       szValue);
@@ -3725,6 +3787,12 @@ void InputSaveConfig(void)
   fprintf(fp, "MusicSource=%s\n", MusicCD ? "CD" : MusicOPL ? "MIDI_OPL" : MusicOS ? "MIDI_OS" : "MIDI");
   fprintf(fp, "InfiniteDrawDistance=%.2f\n", g_fDrawDistanceFraction);
   fprintf(fp, "NoCollisionLimit=%d\n", g_bNoCollisionLimit ? 1 : 0);
+#if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
+  fprintf(fp, "ServerType=%s\n",
+          NetFrontendPreferredMode() == NET_MODE_LEGACY ? "Legacy" :
+          NetFrontendServerType() == NET_SERVER_LAN ? "LAN" : "Public");
+  fprintf(fp, "RendezvousServer=%s\n", NetFrontendRendezvous());
+#endif
   fprintf(fp, "AirborneCollisions=%d\n", g_bAirborneCollisions ? 1 : 0);
   fprintf(fp, "AIAutomaticGears=%d\n", g_bAINoCheatStart ? 1 : 0);
   fprintf(fp, "FixCarMenuBug=%d\n", g_bFixCarMenuBug ? 1 : 0);
@@ -3751,6 +3819,11 @@ void InputSaveConfig(void)
                                   g_iCRTFilterMode == 2 ? "Hyllian" : "Off");
   fprintf(fp, "SignsOnTop=%s\n",  g_bSignsOnTop  ? "On" : "Off");
   fprintf(fp, "ShiftFreeze=%s\n", g_bShiftFreezeEnabled ? "On" : "Off");
+  fprintf(fp, "ShiftTextureIds=%s\n", g_bShiftTextureIds ? "On" : "Off");
+  fprintf(fp, "MuteWhenMinimized=%s\n", g_bMuteWhenMinimized ? "On" : "Off");
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+  fprintf(fp, "FullscreenOnBoot=%d\n", g_bFullscreenOnBoot ? 1 : 0);
+#endif
   fprintf(fp, "KeepWindowSize=%d\n", g_bKeepWindowSize ? 1 : 0);
   if (g_bKeepWindowSize) {
     SDL_Window *pWin = ROLLERGetWindow();
