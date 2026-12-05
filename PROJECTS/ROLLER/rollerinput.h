@@ -47,6 +47,11 @@ typedef struct
   uint8 *pbyButtons;
   uint8 *pbyMenuPrevButtons;
   uint8 byMenuPrevGamepadButtons[SDL_GAMEPAD_BUTTON_COUNT];
+  // Menu inputs held at a moment menu input was off (InputUpdateMenuControls): ignored by the
+  // menus until released. Bit n: button n (0 and 1), gamepad button n, hat n.
+  uint32 uiMenuBlockedButtons;
+  uint32 uiMenuBlockedGamepadButtons;
+  uint32 uiMenuBlockedHats;
 #if defined(IS_WASM)
   bool abMenuGamepadAxisReady[SDL_GAMEPAD_AXIS_COUNT];
 #endif
@@ -138,6 +143,8 @@ int InputCapturePoll(int iAction, tInputBinding *pBindingOut);
 void InputGetBindingPreview(const tInputBinding *pBinding, tInputBindingPreview *pPreview);
 int InputGetDeviceCount(void);
 const tInputDevice *InputGetDevice(int iDeviceRef);
+const tInputDevice *InputGetActionDevice(int iAction);
+bool InputSDLControllersEnabled(void);
 
 //-------------------------------------------------------------------------------------------------
 #endif

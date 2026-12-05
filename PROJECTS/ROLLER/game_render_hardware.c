@@ -66,9 +66,20 @@ typedef struct {
     int             designIdx;
 } GRHWCarMesh;
 
+/* View-depth span of one car's drawn body in the view being queued. Recorded
+ * by game_render_hw_draw_car, used once by game_render_hw_draw_car_smoke for
+ * the same car right after it (game_render_draw_car calls them in that order
+ * for each car and view). */
+typedef struct {
+    bool  valid;
+    float minZ, maxZ;     /* view depth of the nearest and farthest hitbox corner */
+    float pullFraction;   /* the body's sink pull (apply_sink_pull), 0 when none */
+} GRHWSmokeSpan;
+
 struct GameRendererHardware {
     SDL_GPUDevice *device;
     GRHWCarMesh    meshes[GAME_RENDER_HW_NUM_CARS];
+    GRHWSmokeSpan  smokeSpan[GAME_RENDER_HW_NUM_CARS];
 };
 
 /* Smoothed scrX/scrY for each car's name tag (EMA filter, -1 = uninitialised).
@@ -563,71 +574,426 @@ static bool shadow_in_tunnel(int chunk, float localY, float localZ)
     return (iSurface == 5 || iSurface == 6 || iSurface == 9) && localZ < ti->fRoofHeight;
 }
 
-/* Chunk-local shadow corners of a car on the track. Each corner takes the height
- * of the ground beneath it, so the shadow follows banked shoulders at any
- * heading. The height source is chosen as in car.c:1339-1407, with two
- * differences:
- *  - SW only ever lowers a corner to that height. Here it is set outright,
- *    because a corner left under the surface would fail the depth test.
- *  - SW's de-banked fallback (car.c:1409-1431) is not mirrored: it reads
- *    carworld[], which the grounded path has not filled for this car by then.
- *    Such corners use getbankz(). */
-static void grounded_shadow_corners(int carIdx, int chunk, int designIdx,
-                                    const GameRenderCarPose *pose,
-                                    float corners[4][3])
+/* ==========================================================================
+ * Ground under a car across chunk joints
+ *
+ * Each chunk's road is flat in its own frame (localdata[]), and neighbouring
+ * frames meet at an angle at the chunk joint (TrakPt[], transfrm.c
+ * initlocalsection). putflat() rests the car on its current chunk only, and
+ * getgroundz()/getroadz()/getbankz() only know the chunk they are given, so
+ * near a joint where the road bends upwards, parts of the car and of its
+ * shadow lie under the neighbouring chunk's road (CONFIRMED from code; where
+ * it bends downwards they lie above it). SW paints the car after the road and
+ * shows it whole; HW depth-tests it against the road. The helpers below
+ * measure the ground in the chunk a point actually lies in.
+ * ========================================================================== */
+
+/* Chunk-local point (isPoint) or direction to world space. Same convention as
+ * chunk_model_matrix(): world = rows(pointAy[0..2]) * local - pointAy[3]. */
+static void chunk_to_world(int chunk, const float in[3], bool isPoint, float out[3])
+{
+    const tData *d = &localdata[chunk];
+    out[0] = d->pointAy[0].fX * in[0] + d->pointAy[0].fY * in[1] + d->pointAy[0].fZ * in[2];
+    out[1] = d->pointAy[1].fX * in[0] + d->pointAy[1].fY * in[1] + d->pointAy[1].fZ * in[2];
+    out[2] = d->pointAy[2].fX * in[0] + d->pointAy[2].fY * in[1] + d->pointAy[2].fZ * in[2];
+    if (isPoint) {
+        out[0] -= d->pointAy[3].fX;
+        out[1] -= d->pointAy[3].fY;
+        out[2] -= d->pointAy[3].fZ;
+    }
+}
+
+/* Inverse of chunk_to_world(). pointAy[0..2] is a rotation built in
+ * initlocalsection(), so its inverse is the transpose (the same world-to-local
+ * formula the airborne shadow uses below). */
+static void world_to_chunk(int chunk, const float in[3], bool isPoint, float out[3])
+{
+    const tData *d = &localdata[chunk];
+    float rx = in[0], ry = in[1], rz = in[2];
+    if (isPoint) {
+        rx += d->pointAy[3].fX;
+        ry += d->pointAy[3].fY;
+        rz += d->pointAy[3].fZ;
+    }
+    out[0] = d->pointAy[0].fX * rx + d->pointAy[1].fX * ry + d->pointAy[2].fX * rz;
+    out[1] = d->pointAy[0].fY * rx + d->pointAy[1].fY * ry + d->pointAy[2].fY * rz;
+    out[2] = d->pointAy[0].fZ * rx + d->pointAy[1].fZ * ry + d->pointAy[2].fZ * rz;
+}
+
+static void chunk_to_chunk(int from, int to, const float in[3], bool isPoint, float out[3])
+{
+    if (from == to) {
+        out[0] = in[0]; out[1] = in[1]; out[2] = in[2];
+        return;
+    }
+    float w[3];
+    chunk_to_world(from, in, isPoint, w);
+    world_to_chunk(to, w, isPoint, out);
+}
+
+/* A chunk joint seen from the car's chunk: the line through the joint's road
+ * edge points in that chunk's XY plane, as a signed distance that is > 0 on
+ * the far side. */
+typedef struct {
+    int   chunk;      /* chunk on the far side; -1 = no usable joint */
+    float nx, ny, c;  /* distance = nx * x + ny * y + c */
+} GRHWJoint;
+
+static float joint_distance(const GRHWJoint *j, float x, float y)
+{
+    return j->nx * x + j->ny * y + j->c;
+}
+
+static void chunk_joint(int chunk, bool forward, GRHWJoint *j)
+{
+    j->chunk = -1;
+    j->nx = j->ny = j->c = 0.0f;
+    if (TRAK_LEN < 3 || chunk < 0 || chunk >= TRAK_LEN) return;
+    int next = (chunk + 1 == TRAK_LEN) ? 0 : chunk + 1;
+    int prev = (chunk == 0) ? TRAK_LEN - 1 : chunk - 1;
+    /* TrakPt[k] is the start boundary of chunk k; its points 2 and 3 are the
+     * left and right edges of the road centre strip (initlocalsection). */
+    const tGroundPt *b = &TrakPt[forward ? next : chunk];
+    float wl[3] = { b->pointAy[2].fX, b->pointAy[2].fY, b->pointAy[2].fZ };
+    float wr[3] = { b->pointAy[3].fX, b->pointAy[3].fY, b->pointAy[3].fZ };
+    float l[3], r[3];
+    world_to_chunk(chunk, wl, true, l);
+    world_to_chunk(chunk, wr, true, r);
+    float ex = r[0] - l[0], ey = r[1] - l[1];
+    float len = sqrtf(ex * ex + ey * ey);
+    if (!(len > 1.0f)) return;
+    float nx = ey / len, ny = -ex / len;
+    /* The chunk runs along its own X axis: forward joints face +X. */
+    if ((nx < 0.0f) == forward) { nx = -nx; ny = -ny; }
+    j->nx = nx;
+    j->ny = ny;
+    j->c = -(nx * l[0] + ny * l[1]);
+    j->chunk = forward ? next : prev;
+}
+
+/* Height source of one chunk, chosen as in car.c:1339-1407 (see
+ * ground_rule_build). */
+enum { GRHW_GROUND_FLOOR, GRHW_GROUND_ROAD, GRHW_GROUND_BANK };
+
+typedef struct {
+    int   chunk;
+    int   kind;     /* GRHW_GROUND_* */
+    bool  tunnel;
+    float fLeftEdge, fRightEdge;
+} GRHWGroundRule;
+
+static float ground_rule_height(const GRHWGroundRule *g, float x, float y)
+{
+    if (g->tunnel)
+        return (float)getroadz(x, y, g->chunk);
+    if (g->kind == GRHW_GROUND_BANK)
+        return (float)getbankz(y, g->chunk, NULL);
+    if (g->kind == GRHW_GROUND_FLOOR && (y > g->fLeftEdge || y < g->fRightEdge))
+        return (float)getbankz(y, g->chunk, NULL);
+    return (float)getgroundz(x, y, g->chunk);
+}
+
+/* The branch choice of car.c:1339-1407 for one chunk, from the car centre and
+ * the posed footprint corners given in that chunk's frame:
+ *  - GroundColour[][2] == -2: per point, road (tunnel), bank (outside the
+ *    shoulders) or ground.
+ *  - on track (GroundColour[][2] == -1, or any corner within the shoulders on
+ *    a solid lane and no more than 400 under the ground): road or ground.
+ *  - otherwise: road (tunnel) or bank.
+ * SW's de-banked fallback (car.c:1409-1431) is not mirrored: it reads
+ * carworld[], which the grounded path has not filled for this car by then. */
+static void ground_rule_build(GRHWGroundRule *g, int carIdx, int chunk,
+                              const float centre[3], float posed[4][3])
+{
+    const tData *d = &localdata[chunk];
+    const tTrackInfo *ti = &TrackInfo[chunk];
+    g->chunk = chunk;
+    g->fLeftEdge  =  d->fTrackHalfWidth + ti->fLShoulderWidth;
+    g->fRightEdge = -d->fTrackHalfWidth - ti->fRShoulderWidth;
+    g->tunnel = shadow_in_tunnel(chunk, centre[1], centre[2]);
+
+    int iGroundColorType = GroundColour[chunk][2];
+    if (iGroundColorType == -2) {
+        g->kind = GRHW_GROUND_FLOOR;
+        return;
+    }
+    bool onTrack = (iGroundColorType == -1);
+    bool solidLane = (TrakColour[chunk][Car[carIdx].iLaneType] & SURFACE_FLAG_SKIP_RENDER) == 0;
+    for (int k = 0; k < 4 && !onTrack; k++) {
+        float x = posed[k][0], y = posed[k][1];
+        float z = g->tunnel ? (float)getroadz(x, y, chunk) : (float)getgroundz(x, y, chunk);
+        if (solidLane && y <= g->fLeftEdge && y >= g->fRightEdge && z - 400.0f <= posed[k][2])
+            onTrack = true;
+    }
+    g->kind = onTrack ? GRHW_GROUND_ROAD : GRHW_GROUND_BANK;
+}
+
+/* Slots: the car's chunk, the chunk past its forward joint, the chunk past
+ * its backward joint. */
+#define GRHW_SLOT_CAR      0
+#define GRHW_SLOT_FORWARD  1
+#define GRHW_SLOT_BACKWARD 2
+#define GRHW_SLOTS         3
+
+typedef struct {
+    int            carIdx;
+    float          centre[3];        /* car position, car chunk frame */
+    float          posed[4][3];      /* footprint corners: yaw-only x and y, fully posed z */
+    GRHWJoint      joint[GRHW_SLOTS];  /* [0] = the car's own chunk, nx = ny = c = 0 */
+    GRHWGroundRule rule[GRHW_SLOTS];
+    bool           ruleReady[GRHW_SLOTS];
+} GRHWGround;
+
+static void ground_init(GRHWGround *g, int carIdx, int chunk, int designIdx,
+                        const GameRenderCarPose *pose)
 {
     static const float kToRad = (float)(2.0 * 3.14159265358979) / 16384.0f;
     float CY = cosf((float)pose->yaw * kToRad), SY = sinf((float)pose->yaw * kToRad);
-    float footX[4], footY[4], posedZ[4];
+    float footX[4], footY[4];
     car_shadow_footprint(designIdx, footX, footY);
+
+    g->carIdx = carIdx;
+    g->centre[0] = pose->position.fX;
+    g->centre[1] = pose->position.fY;
+    g->centre[2] = pose->position.fZ;
 
     /* Yaw alone places the footprint, so it neither mirrors when the car rolls
      * over nor collapses when pitch reaches 90 deg. The fully rotated corner
-     * height is only used by the on-track test below. */
+     * height is only used by the on-track test. */
     float Mpose[16];
     car_model_matrix(Mpose, pose);
     for (int k = 0; k < 4; k++) {
-        corners[k][0] = pose->position.fX + CY * footX[k] - SY * footY[k];
-        corners[k][1] = pose->position.fY + SY * footX[k] + CY * footY[k];
-        posedZ[k] = Mpose[2] * footX[k] + Mpose[6] * footY[k] + pose->position.fZ;
+        g->posed[k][0] = pose->position.fX + CY * footX[k] - SY * footY[k];
+        g->posed[k][1] = pose->position.fY + SY * footX[k] + CY * footY[k];
+        g->posed[k][2] = Mpose[2] * footX[k] + Mpose[6] * footY[k] + pose->position.fZ;
     }
 
-    const tData *d = &localdata[chunk];
-    const tTrackInfo *ti = &TrackInfo[chunk];
-    float fLeftEdge  =  d->fTrackHalfWidth + ti->fLShoulderWidth;
-    float fRightEdge = -d->fTrackHalfWidth - ti->fRShoulderWidth;
-    bool tunnel = shadow_in_tunnel(chunk, pose->position.fY, pose->position.fZ);
-    int iGroundColorType = GroundColour[chunk][2];
+    g->joint[GRHW_SLOT_CAR].chunk = chunk;
+    g->joint[GRHW_SLOT_CAR].nx = g->joint[GRHW_SLOT_CAR].ny = g->joint[GRHW_SLOT_CAR].c = 0.0f;
+    chunk_joint(chunk, true,  &g->joint[GRHW_SLOT_FORWARD]);
+    chunk_joint(chunk, false, &g->joint[GRHW_SLOT_BACKWARD]);
+    for (int s = 0; s < GRHW_SLOTS; s++) g->ruleReady[s] = false;
+}
 
-    if (iGroundColorType == -2) {
+static const GRHWGroundRule *ground_rule(GRHWGround *g, int slot)
+{
+    if (!g->ruleReady[slot]) {
+        int carChunk = g->joint[GRHW_SLOT_CAR].chunk;
+        int chunk = g->joint[slot].chunk;
+        float centre[3], posed[4][3];
+        chunk_to_chunk(carChunk, chunk, g->centre, true, centre);
+        for (int k = 0; k < 4; k++)
+            chunk_to_chunk(carChunk, chunk, g->posed[k], true, posed[k]);
+        ground_rule_build(&g->rule[slot], g->carIdx, chunk, centre, posed);
+        g->ruleReady[slot] = true;
+    }
+    return &g->rule[slot];
+}
+
+/* Slot of the chunk a car-chunk point (x, y) lies in. With very short chunks a
+ * point can be past both joints; the farther one wins. */
+static int ground_slot_at(const GRHWGround *g, float x, float y)
+{
+    float dF = g->joint[GRHW_SLOT_FORWARD].chunk >= 0
+             ? joint_distance(&g->joint[GRHW_SLOT_FORWARD], x, y) : -1.0f;
+    float dB = g->joint[GRHW_SLOT_BACKWARD].chunk >= 0
+             ? joint_distance(&g->joint[GRHW_SLOT_BACKWARD], x, y) : -1.0f;
+    if (dF > 0.0f && dF >= dB) return GRHW_SLOT_FORWARD;
+    if (dB > 0.0f) return GRHW_SLOT_BACKWARD;
+    return GRHW_SLOT_CAR;
+}
+
+/* Car-chunk Z of the slot's ground straight above or below (x, y) along the
+ * car chunk's Z axis. For a neighbour chunk the point is moved along that
+ * axis until it lies on the neighbour's ground (two steps; the neighbour's
+ * ground is flat except for bank twist and shoulders, so the second step only
+ * corrects for those). */
+static float ground_height_below(GRHWGround *g, int slot, float x, float y)
+{
+    float zCar = ground_rule_height(ground_rule(g, GRHW_SLOT_CAR), x, y);
+    if (slot == GRHW_SLOT_CAR) return zCar;
+
+    const GRHWGroundRule *rule = ground_rule(g, slot);
+    int carChunk = g->joint[GRHW_SLOT_CAR].chunk;
+    float p[3] = { x, y, zCar }, q[3];
+    static const float up[3] = { 0.0f, 0.0f, 1.0f };
+    float upN[3];
+    chunk_to_chunk(carChunk, rule->chunk, p, true, q);
+    chunk_to_chunk(carChunk, rule->chunk, up, false, upN);
+    if (upN[2] < 0.1f) return zCar;  /* frames more than about 84 deg apart: no sensible answer */
+    float z = zCar;
+    for (int step = 0; step < 2; step++) {
+        float t = (ground_rule_height(rule, q[0], q[1]) - q[2]) / upN[2];
+        z += t;
+        q[0] += t * upN[0];
+        q[1] += t * upN[1];
+        q[2] += t * upN[2];
+    }
+    return z;
+}
+
+/* How far a car-chunk point lies under the slot's ground, measured along that
+ * chunk's Z axis; <= 0 when it is on or above it. */
+static float ground_penetration(GRHWGround *g, int slot, const float p[3])
+{
+    const GRHWGroundRule *rule = ground_rule(g, slot);
+    float q[3];
+    chunk_to_chunk(g->joint[GRHW_SLOT_CAR].chunk, rule->chunk, p, true, q);
+    return ground_rule_height(rule, q[0], q[1]) - q[2];
+}
+
+/* ==========================================================================
+ * Grounded car shadow pieces
+ * ========================================================================== */
+
+/* One vertex of a shadow piece in the car chunk's XY plane. */
+#define GRHW_SIDE_NEAR   0  /* car's chunk */
+#define GRHW_SIDE_BEYOND 1  /* chunk past the joint */
+#define GRHW_SIDE_JOINT  2  /* on the joint line */
+typedef struct {
+    float x, y;
+    int   side;
+} GRHWShadowVert;
+
+static GRHWShadowVert shadow_vert(float x, float y, int side)
+{
+    GRHWShadowVert v = { x, y, side };
+    return v;
+}
+
+/* Splits the footprint (cyclic corners q[0..3]) along a joint line, given each
+ * corner's signed distance d[k] to it (> 0 = beyond). Writes one or two quads
+ * whose triangles are 0-1-2 and 0-2-3 (shadow_corner_matrix()) and returns the
+ * count. Every corner of a two-piece split lies on the joint line or on one
+ * side of it:
+ *  - two corners beyond: two quads, both starting with the two joint points,
+ *    so their shared edge is built from the same values in both draws;
+ *  - one corner alone on its side: piece 0 holds the lone corner's triangle
+ *    and, across the joint, the neighbouring triangle (I, J, k+1); piece 1 is
+ *    the rest. They share edge I to k+1 at the same corner slots (0 and 3).
+ * Pure function of its arguments. */
+static int split_shadow_footprint(const float qx[4], const float qy[4], const float d[4],
+                                  GRHWShadowVert out[2][4])
+{
+    int side[4], nBeyond = 0;
+    for (int k = 0; k < 4; k++) {
+        side[k] = d[k] > 0.0f ? GRHW_SIDE_BEYOND : GRHW_SIDE_NEAR;
+        if (side[k] == GRHW_SIDE_BEYOND) nBeyond++;
+    }
+
+    int pair = -1;
+    if (nBeyond == 2) {
+        for (int k = 0; k < 4; k++)
+            if (side[k] == GRHW_SIDE_BEYOND && side[(k + 1) & 3] == GRHW_SIDE_BEYOND) { pair = k; break; }
+    }
+    if (nBeyond == 0 || nBeyond == 4 || (nBeyond == 2 && pair < 0)) {
+        /* Not split. Two opposite corners beyond cannot happen for a line and
+         * a convex quad; it is handled as unsplit for safety. */
+        for (int k = 0; k < 4; k++) out[0][k] = shadow_vert(qx[k], qy[k], side[k]);
+        return 1;
+    }
+
+#define GRHW_EDGE_CROSS(p, q) \
+    shadow_vert(qx[p] + d[p] / (d[p] - d[q]) * (qx[q] - qx[p]), \
+                qy[p] + d[p] / (d[p] - d[q]) * (qy[q] - qy[p]), GRHW_SIDE_JOINT)
+
+    /* ka: first corner of the beyond pair, or the corner alone on its side;
+     * kb, kc, kd follow it cyclically. */
+    int ka = pair;
+    if (nBeyond != 2) {
+        ka = 0;
+        for (int i = 0; i < 4; i++)
+            if ((side[i] == GRHW_SIDE_BEYOND) == (nBeyond == 1)) { ka = i; break; }
+    }
+    int kb = (ka + 1) & 3, kc = (ka + 2) & 3, kd = (ka + 3) & 3;
+
+    if (nBeyond == 2) {
+        GRHWShadowVert pairI = GRHW_EDGE_CROSS(kb, kc);
+        GRHWShadowVert pairJ = GRHW_EDGE_CROSS(kd, ka);
+        out[0][0] = pairI; out[0][1] = pairJ;
+        out[0][2] = shadow_vert(qx[ka], qy[ka], side[ka]);
+        out[0][3] = shadow_vert(qx[kb], qy[kb], side[kb]);
+        out[1][0] = pairI; out[1][1] = pairJ;
+        out[1][2] = shadow_vert(qx[kd], qy[kd], side[kd]);
+        out[1][3] = shadow_vert(qx[kc], qy[kc], side[kc]);
+        return 2;
+    }
+
+    GRHWShadowVert loneI = GRHW_EDGE_CROSS(kd, ka);
+    GRHWShadowVert loneJ = GRHW_EDGE_CROSS(ka, kb);
+    out[0][0] = loneI;
+    out[0][1] = shadow_vert(qx[ka], qy[ka], side[ka]);
+    out[0][2] = loneJ;
+    out[0][3] = shadow_vert(qx[kb], qy[kb], side[kb]);
+    out[1][0] = loneI;
+    out[1][1] = shadow_vert(qx[kd], qy[kd], side[kd]);
+    out[1][2] = shadow_vert(qx[kc], qy[kc], side[kc]);
+    out[1][3] = shadow_vert(qx[kb], qy[kb], side[kb]);
+#undef GRHW_EDGE_CROSS
+    return 2;
+}
+
+/* Car-chunk shadow pieces of a car on the track (at most two). Each vertex
+ * takes the height of the ground beneath it in the chunk it lies in, so the
+ * shadow follows banked shoulders at any heading and lies on the drawn road
+ * on both sides of a chunk joint. Differences from car.c:1339-1407:
+ *  - SW only ever lowers a corner to that height, and only in the car's own
+ *    chunk. Here it is set outright, in the chunk the point lies in, because
+ *    a point left under the drawn road would fail the depth test.
+ *  - Only the joint the footprint reaches farthest past is split; with chunks
+ *    shorter than the footprint, corners past the other joint keep their own
+ *    chunk's extended ground.
+ *  - Joint points take the higher of the two chunks' heights, so neither
+ *    piece starts under its road. */
+static int grounded_shadow_pieces(GRHWGround *g, float pieces[2][4][3])
+{
+    float qx[4], qy[4];
+    for (int k = 0; k < 4; k++) { qx[k] = g->posed[k][0]; qy[k] = g->posed[k][1]; }
+
+    int farSlot = GRHW_SLOT_CAR;
+    float farD[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, bestReach = 0.0f;
+    for (int slot = GRHW_SLOT_FORWARD; slot <= GRHW_SLOT_BACKWARD; slot++) {
+        if (g->joint[slot].chunk < 0) continue;
+        float d[4], reach = 0.0f;
         for (int k = 0; k < 4; k++) {
-            float x = corners[k][0], y = corners[k][1];
-            if (tunnel)
-                corners[k][2] = (float)getroadz(x, y, chunk);
-            else if (y > fLeftEdge || y < fRightEdge)
-                corners[k][2] = (float)getbankz(y, chunk, NULL);
-            else
-                corners[k][2] = (float)getgroundz(x, y, chunk);
+            d[k] = joint_distance(&g->joint[slot], qx[k], qy[k]);
+            if (d[k] > reach) reach = d[k];
         }
-        return;
+        if (reach > bestReach) {
+            bestReach = reach;
+            farSlot = slot;
+            for (int k = 0; k < 4; k++) farD[k] = d[k];
+        }
     }
 
-    bool onTrack = (iGroundColorType == -1);
-    bool solidLane = (TrakColour[chunk][Car[carIdx].iLaneType] & SURFACE_FLAG_SKIP_RENDER) == 0;
-    for (int k = 0; k < 4; k++) {
-        float x = corners[k][0], y = corners[k][1];
-        corners[k][2] = tunnel ? (float)getroadz(x, y, chunk)
-                               : (float)getgroundz(x, y, chunk);
-        if (solidLane && y <= fLeftEdge && y >= fRightEdge && corners[k][2] - 400.0f <= posedZ[k])
-            onTrack = true;
+    GRHWShadowVert verts[2][4];
+    int count;
+    if (farSlot == GRHW_SLOT_CAR) {
+        for (int k = 0; k < 4; k++) verts[0][k] = shadow_vert(qx[k], qy[k], GRHW_SIDE_NEAR);
+        count = 1;
+    } else {
+        count = split_shadow_footprint(qx, qy, farD, verts);
     }
-    if (onTrack) return;
 
-    for (int k = 0; k < 4; k++) {
-        float x = corners[k][0], y = corners[k][1];
-        corners[k][2] = tunnel ? (float)getroadz(x, y, chunk)
-                               : (float)getbankz(y, chunk, NULL);
+    for (int p = 0; p < count; p++) {
+        for (int k = 0; k < 4; k++) {
+            const GRHWShadowVert *v = &verts[p][k];
+            float z;
+            if (v->side == GRHW_SIDE_NEAR) {
+                z = ground_height_below(g, GRHW_SLOT_CAR, v->x, v->y);
+            } else if (v->side == GRHW_SIDE_BEYOND) {
+                z = ground_height_below(g, farSlot, v->x, v->y);
+            } else {
+                float zNear = ground_height_below(g, GRHW_SLOT_CAR, v->x, v->y);
+                float zFar  = ground_height_below(g, farSlot, v->x, v->y);
+                z = zNear > zFar ? zNear : zFar;
+            }
+            pieces[p][k][0] = v->x;
+            pieces[p][k][1] = v->y;
+            pieces[p][k][2] = z;
+        }
     }
+    return count;
 }
 
 /* Column-major model matrix taking the grounded shadow quad's vertices (origin,
@@ -643,6 +1009,213 @@ static void shadow_corner_matrix(float M[16], float corners[4][3])
     }
     M[3] = M[7] = M[11] = 0.0f;
     M[15] = 1.0f;
+}
+
+/* ==========================================================================
+ * Car body depth pull where the car dips under the drawn road
+ *
+ * SW draws the whole car over the road (painter's order, no depth test).
+ * HW keeps the LESS depth test, so the car's own faces stay in order and it
+ * stays behind nearer walls, and instead draws this car as if scaled toward
+ * the eye by a factor s < 1: the same pixels, each one (1 - s) * depth nearer.
+ * Only clip Z changes; X, Y and W (and so fog, which reads W) do not.
+ * ========================================================================== */
+
+#define GRHW_SINK_MIN_DEPTH    0.5f    /* world units under the road that count as touching */
+#define GRHW_SINK_MIN_SIN      0.2f    /* floor for the view ray's angle to the road */
+#define GRHW_SINK_MAX_PULL     150.0f  /* most any point of the car is pulled, world units */
+#define GRHW_SINK_MAX_FRACTION 0.5f    /* keeps s >= 0.5, so the near plane moves to 2x at most */
+
+/* Eye position of a view-projection matrix built by build_mvp() in
+ * scene_render_gpu.c: clip X, Y and W are all zero at the eye. Pure function. */
+static bool eye_from_vp(const float vp[16], float eye[3])
+{
+    static const int rows[3] = { 0, 1, 3 };
+    double a[3][3], b[3];
+    for (int i = 0; i < 3; i++) {
+        int r = rows[i];
+        a[i][0] = vp[0 + r];
+        a[i][1] = vp[4 + r];
+        a[i][2] = vp[8 + r];
+        b[i] = -(double)vp[12 + r];
+    }
+    double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+               - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+               + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (fabs(det) < 1e-12) return false;
+    for (int c = 0; c < 3; c++) {
+        double m[3][3];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                m[i][j] = (j == c) ? b[i] : a[i][j];
+        double detC = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                    - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                    + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        eye[c] = (float)(detC / det);
+    }
+    return true;
+}
+
+/* View depth (clip W) of a world point. */
+static float view_depth(const float vp[16], const float w[3])
+{
+    return vp[3] * w[0] + vp[7] * w[1] + vp[11] * w[2] + vp[15];
+}
+
+typedef struct {
+    const float *vp;
+    float        eye[3];
+    float        pullFraction;   /* largest (1 - s) needed so far */
+} GRHWSinkPull;
+
+/* Pull needed for one car-chunk point measured against one slot's ground:
+ * a point h under a road seen at angle a to it is hidden by road that is
+ * h / sin(a) nearer along the view ray, so the point must come that much
+ * nearer: (1 - s) * depth >= h / sin(a). */
+static void sink_pull_point(GRHWGround *g, int slot, const float p[3], GRHWSinkPull *pull)
+{
+    float h = ground_penetration(g, slot, p);
+    if (!(h > GRHW_SINK_MIN_DEPTH)) return;
+
+    static const float up[3] = { 0.0f, 0.0f, 1.0f };
+    float w[3], n[3];
+    chunk_to_world(g->joint[GRHW_SLOT_CAR].chunk, p, true, w);
+    chunk_to_world(g->joint[slot].chunk, up, false, n);
+    float depth = view_depth(pull->vp, w);
+    if (!(depth > SCENE_GPU_NEAR)) return;
+
+    float rx = w[0] - pull->eye[0], ry = w[1] - pull->eye[1], rz = w[2] - pull->eye[2];
+    float len = sqrtf(rx * rx + ry * ry + rz * rz);
+    if (!(len > 0.0f)) return;
+    float sinA = fabsf(rx * n[0] + ry * n[1] + rz * n[2]) / len;
+    if (sinA < GRHW_SINK_MIN_SIN) sinA = GRHW_SINK_MIN_SIN;
+    float pointFraction = (h / sinA) / depth;
+    if (pointFraction > pull->pullFraction) pull->pullFraction = pointFraction;
+}
+
+/* Fraction (1 - s) by which this car's draw is pulled toward the eye, 0 when
+ * no hitbox point dips under the drawn ground. Mbody maps car space to the
+ * car chunk's frame (the drawn body: visual offsets and lift included).
+ * Measured points: the 8 hitbox corners, each in the chunk it lies in, and
+ * every point where a hitbox edge crosses a joint, against both chunks (the
+ * ridge at a crest). The hitbox contains every vertex of the car, and the
+ * road of one chunk is a plane apart from bank twist and shoulders, so on the
+ * road these points bound the dip of the whole car. */
+static float car_sink_pull(GRHWGround *g, int designIdx, const float Mbody[16], const float vp[16])
+{
+    GRHWSinkPull pull;
+    pull.vp = vp;
+    pull.pullFraction = 0.0f;
+    if (!eye_from_vp(vp, pull.eye)) return 0.0f;
+
+    const tVec3 *hb = CarBox.hitboxAy[designIdx];
+    float hitbox[8][3], maxDepth = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        for (int row = 0; row < 3; row++)
+            hitbox[k][row] = Mbody[0 + row] * hb[k].fX + Mbody[4 + row] * hb[k].fY
+                           + Mbody[8 + row] * hb[k].fZ + Mbody[12 + row];
+        float w[3];
+        chunk_to_world(g->joint[GRHW_SLOT_CAR].chunk, hitbox[k], true, w);
+        float depth = view_depth(vp, w);
+        if (depth > maxDepth) maxDepth = depth;
+    }
+    if (!(maxDepth > SCENE_GPU_NEAR)) return 0.0f;
+
+    for (int k = 0; k < 8; k++)
+        sink_pull_point(g, ground_slot_at(g, hitbox[k][0], hitbox[k][1]), hitbox[k], &pull);
+
+    /* Hitbox corners 0-3 are the bottom face and 4-7 the top face, in the same
+     * order (car.c CalcCarSizes). */
+    static const int edges[12][2] = {
+        { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
+        { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
+        { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+    };
+    for (int slot = GRHW_SLOT_FORWARD; slot <= GRHW_SLOT_BACKWARD; slot++) {
+        if (g->joint[slot].chunk < 0) continue;
+        for (int e = 0; e < 12; e++) {
+            const float *a = hitbox[edges[e][0]], *b = hitbox[edges[e][1]];
+            float da = joint_distance(&g->joint[slot], a[0], a[1]);
+            float db = joint_distance(&g->joint[slot], b[0], b[1]);
+            if ((da > 0.0f) == (db > 0.0f)) continue;
+            float t = da / (da - db);
+            float x[3] = { a[0] + t * (b[0] - a[0]),
+                           a[1] + t * (b[1] - a[1]),
+                           a[2] + t * (b[2] - a[2]) };
+            sink_pull_point(g, GRHW_SLOT_CAR, x, &pull);
+            sink_pull_point(g, slot, x, &pull);
+        }
+    }
+
+    float limit = GRHW_SINK_MAX_PULL / maxDepth;
+    if (limit > GRHW_SINK_MAX_FRACTION) limit = GRHW_SINK_MAX_FRACTION;
+    return pull.pullFraction < limit ? pull.pullFraction : limit;
+}
+
+/* Applies a pull to a finished car or shadow MVP. Scaling the object about
+ * the eye by s leaves clip X, Y, W proportional and turns clip Z = zF * w + zB
+ * into zF * s * w + zB; dividing the whole clip vector by s (same pixel, same
+ * depth) gives clip Z + zB * (1 / s - 1) with X, Y, W unchanged. With s = 1 -
+ * pullFraction that is a constant added to clip Z: NDC depth becomes that of
+ * a point at s times the view depth. Pure function. */
+static void apply_sink_pull(float mvp[16], float pullFraction)
+{
+    if (!(pullFraction > 0.0f)) return;
+    const float zB = -(SCENE_GPU_FAR * SCENE_GPU_NEAR) / (SCENE_GPU_FAR - SCENE_GPU_NEAR);
+    mvp[14] += zB * pullFraction / (1.0f - pullFraction);
+}
+
+/* Car shadows lie on the physics ground (or, airborne, on a plane fitted to
+ * it), and the road's depth test hides any part that ends up under the drawn
+ * surface. Even with the split at chunk joints, shadows at dips were seen
+ * hidden in game; which difference between drawn road and physics ground
+ * causes it is not identified (candidates: bank twist, where the road is two
+ * flat triangles over a curved physics surface; shoulders; the joint line off
+ * the road strip). Every car shadow draw is therefore pulled toward the eye
+ * by this many world units at its own centre. The value is empirical: 30 and
+ * 150 left parts of the shadow hidden at some spots on a real GPU, 250 did
+ * not. A constant depth bias cannot do this, because its world size
+ * grows with the square of the view depth (the shadow pipeline's -200 / -5
+ * is about 1 world unit at depth 1000), so a bias large enough near the
+ * camera lets far shadows through walls. The shadow can show through
+ * anything less than about this far in front of it (kerbs, fence bases, low
+ * walls). */
+#define GRHW_SHADOW_PULL 250.0f
+
+/* Pull fraction for a shadow whose centre is at a world point: the same
+ * scale-about-the-eye pull as the body, sized so the world pull is
+ * GRHW_SHADOW_PULL at that centre (s = 1 - D / depth; NDC shift there is
+ * about NEAR * D / depth^2). Capped like the body pull for a centre close to
+ * the eye; 0 for a centre at or behind the near plane. */
+static float shadow_pull_fraction(const float vp[16], const float centreWorld[3])
+{
+    float depth = view_depth(vp, centreWorld);
+    if (!(depth > SCENE_GPU_NEAR)) return 0.0f;
+    float pullFraction = GRHW_SHADOW_PULL / depth;
+    return pullFraction < GRHW_SINK_MAX_FRACTION ? pullFraction : GRHW_SINK_MAX_FRACTION;
+}
+
+/* Records the view-depth span of the drawn body for this car's smoke: the
+ * 8 hitbox corners (which contain every vertex of the car) through Mworld,
+ * the body's car-to-world matrix as drawn, and the pull applied to the body. */
+static void record_smoke_span(GRHWSmokeSpan *span, int designIdx, const float Mworld[16],
+                              const float vp[16], float pullFraction)
+{
+    const tVec3 *hb = CarBox.hitboxAy[designIdx];
+    float minZ = 0.0f, maxZ = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        float w[3];
+        for (int row = 0; row < 3; row++)
+            w[row] = Mworld[0 + row] * hb[k].fX + Mworld[4 + row] * hb[k].fY
+                   + Mworld[8 + row] * hb[k].fZ + Mworld[12 + row];
+        float depth = view_depth(vp, w);
+        if (k == 0 || depth < minZ) minZ = depth;
+        if (k == 0 || depth > maxZ) maxZ = depth;
+    }
+    span->minZ = minZ;
+    span->maxZ = maxZ;
+    span->pullFraction = pullFraction;
+    span->valid = true;
 }
 
 /* ==========================================================================
@@ -687,6 +1260,9 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
 {
     if (!r || !scene || !pose) return;
     if (carIdx < 0 || carIdx >= GAME_RENDER_HW_NUM_CARS) return;
+    /* Set again below once the body is queued; a car that is not drawn
+     * leaves its smoke without a span. */
+    r->smokeSpan[carIdx].valid = false;
 
     GRHWCarMesh *mesh = &r->meshes[carIdx];
     bool wantAdvanced = (textures_off & TEX_OFF_ADVANCED_CARS) != 0;
@@ -745,22 +1321,49 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         chunk_model_matrix(Mc, &localdata[chunk]);
         mat4_mul(Mcar_chunk, Mc, M);
         mat4_mul(mvp, vp, Mcar_chunk);
+
+        /* Ground under the car, per chunk. Built from the physical pose (no
+         * camera lean offsets), like the shadow always was. */
+        GRHWGround ground;
+        ground_init(&ground, carIdx, chunk, designIdx, pose);
+
+        /* Body: pulled toward this view's eye by as much as it dips under the
+         * drawn road (0 when it does not), so it is drawn whole as in SW. vp is
+         * the camera of the view being queued (main, mirror, 2P or cinema). */
+        float bodyPull = car_sink_pull(&ground, designIdx, M, vp);
+        apply_sink_pull(mvp, bodyPull);
         scene_render_gpu_queue_car_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
+        record_smoke_span(&r->smokeSpan[carIdx], designIdx, Mcar_chunk, vp, bodyPull);
 
-        /* Shadow: built from the physical pose (no camera lean offsets), with
-         * every corner on the ground beneath it. */
-        float corners[4][3];
-        grounded_shadow_corners(carIdx, chunk, designIdx, pose, corners);
-        float Mshadow[16], Mshadow_chunk[16], shadowMvp[16];
-        shadow_corner_matrix(Mshadow, corners);
-        mat4_mul(Mshadow_chunk, Mc, Mshadow);
-        mat4_mul(shadowMvp, vp, Mshadow_chunk);
-        scene_render_gpu_queue_car_shadow_draw(scene,
-            vertBuf, mesh->indexBuf, mesh->atlas,
-            mesh->bodyIndexCount + GRHW_SHADOW_QUAD_INDICES,
-            GRHW_SHADOW_QUAD_INDICES, shadowMvp);
+        /* Shadow: one piece, or two when the footprint crosses a chunk joint,
+         * each vertex on the drawn ground beneath it. 16 cars need at most 32
+         * shadow draws, which is SCENE_GPU_MAX_CAR_DRAWS. */
+        float pieces[2][4][3];
+        int pieceCount = grounded_shadow_pieces(&ground, pieces);
+
+        /* One pull for all pieces, sized at the centre of the footprint, so
+         * the pieces stay at matching depths along their shared edge. */
+        float centreLocal[3] = { 0.0f, 0.0f, 0.0f }, centreWorld[3];
+        for (int p = 0; p < pieceCount; p++)
+            for (int k = 0; k < 4; k++)
+                for (int row = 0; row < 3; row++)
+                    centreLocal[row] += pieces[p][k][row] / (float)(4 * pieceCount);
+        chunk_to_world(chunk, centreLocal, true, centreWorld);
+        float shadowPull = shadow_pull_fraction(vp, centreWorld);
+
+        for (int p = 0; p < pieceCount; p++) {
+            float Mshadow[16], Mshadow_chunk[16], shadowMvp[16];
+            shadow_corner_matrix(Mshadow, pieces[p]);
+            mat4_mul(Mshadow_chunk, Mc, Mshadow);
+            mat4_mul(shadowMvp, vp, Mshadow_chunk);
+            apply_sink_pull(shadowMvp, shadowPull);
+            scene_render_gpu_queue_car_shadow_draw(scene,
+                vertBuf, mesh->indexBuf, mesh->atlas,
+                mesh->bodyIndexCount + GRHW_SHADOW_QUAD_INDICES,
+                GRHW_SHADOW_QUAD_INDICES, shadowMvp);
+        }
 
     } else {
         /* Body: no chunk transform (Car.pos is world-space when airborne) */
@@ -768,6 +1371,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         scene_render_gpu_queue_car_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
+        record_smoke_span(&r->smokeSpan[carIdx], designIdx, M, vp, 0.0f);
 
         /* Shadow: replicate car.c:1339-1431's full branch choice for this
          * car's own airborne shadow (3 cases, matching SW exactly):
@@ -919,6 +1523,10 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
 
             float shadowMvp[16];
             mat4_mul(shadowMvp, vp, Mshadow);
+            /* Same fixed world pull as the grounded shadow, at the shadow's
+             * ground point under the car (the quad's model Z is fZLow). */
+            float airCentre[3] = { wx, wy, groundZ };
+            apply_sink_pull(shadowMvp, shadow_pull_fraction(vp, airCentre));
             scene_render_gpu_queue_car_shadow_draw(scene,
                 vertBuf, mesh->indexBuf, mesh->atlas,
                 mesh->bodyIndexCount, GRHW_SHADOW_QUAD_INDICES, shadowMvp);
@@ -1157,6 +1765,286 @@ void game_render_hw_draw_car_name_tag(int carIdx, const GameRenderCarPose *pose,
         scene_render_gpu_screen_quad_textured(gpu, tNdcX, tNdcY, teamTex, 1.0f, 1.0f, 1.0f, 1.0f);
     }
 }
+
+/* ==========================================================================
+ * Car smoke, fire and explosion particles (GPU mode)
+ * ========================================================================== */
+
+/* Extra GPU depth bias for MAYTE's nitro flame specifically (on top of the
+ * general 0.000002f rounding bias below) -- tuned live via debug-overlay
+ * slider against the car body it sits closest to. */
+#define MAYTE_FLAME_DEPTH_BIAS 0.0001f
+
+/* Queues one particle quad on the GPU the way game_render_quad_screen's GPU
+ * branch does for a quad without a palette remap: colour from the palette
+ * entry in the low byte, alpha 0.5 with SURFACE_FLAG_TRANSPARENT, the
+ * particle tile of texture slot 18 with SURFACE_FLAG_APPLY_TEXTURE, and flat
+ * colour when that flag is clear or the tile is missing. Uses the particle
+ * depth set right before it. */
+static void queue_smoke_quad(SceneRendererGPU *gpu, int surf,
+                             const float ndcX[4], const float ndcY[4])
+{
+    const tColor *c = &palette[surf & 0xFF];
+    float cr = (float)c->byR / 63.0f;
+    float cg = (float)c->byG / 63.0f;
+    float cb = (float)c->byB / 63.0f;
+    float ca = (surf & SURFACE_FLAG_TRANSPARENT) ? 0.5f : 1.0f;
+    if ((surf & SURFACE_FLAG_APPLY_TEXTURE) != 0
+        && game_render_get_texture_handle(g_pGameRenderer, 18) != TEXTURE_HANDLE_INVALID) {
+        SDL_GPUTexture *tex = scene_render_gpu_get_particle_tile_texture(
+            gpu, 18, surf & SURFACE_MASK_TEXTURE_INDEX);
+        if (tex && scene_render_gpu_screen_quad_textured(gpu, ndcX, ndcY, tex, cr, cg, cb, ca))
+            return;
+    }
+    scene_render_gpu_screen_quad_flat(gpu, ndcX, ndcY, cr, cg, cb, ca);
+}
+
+/* View depth at which a particle is depth-tested. SW draws a car and its
+ * particles as one object in the track's painter order, so world geometry
+ * covers a particle exactly when it covers the car; the particle's own depth
+ * only orders it against the car's own polygons (car.c DisplayCarWithPose,
+ * CarZOrder). Clamping the depth to the drawn body's view-depth span comes
+ * close to that rule against walls (SW decides per wall piece, the depth test
+ * per pixel, so wall pixels inside the span still compare with the particle's
+ * own depth) and keeps the order against the body. Explosions
+ * (type 2) are tested at the body's nearest corner: SW sorts them in front of
+ * every polygon of their car (CarZOrder key minus 32768). The body's sink pull
+ * scales the result like it scales the body. Without a span (body not drawn)
+ * the particle's own depth is used. */
+static float smoke_test_depth(const GRHWSmokeSpan *span, float camZ, bool explosion)
+{
+    if (!span->valid) return camZ;
+    float nearZ = span->minZ > SCENE_GPU_NEAR ? span->minZ : SCENE_GPU_NEAR;
+    float farZ  = span->maxZ > nearZ ? span->maxZ : nearZ;
+    float z = camZ;
+    if (explosion || z < nearZ) z = nearZ;
+    else if (z > farZ)          z = farZ;
+    return z * (1.0f - span->pullFraction);
+}
+
+/* GPU depth for a view depth, matching the perspective formula in build_mvp.
+ * Tiny forward bias covers CPU vs GPU float rounding (a few ULPs).
+ * Keep it minimal so crash-smoke at wall depth doesn't bleed through.
+ * MAYTE's nitro flame sits low and close to the car body -- the tiny bias
+ * above isn't quite enough to keep it from being clipped by the car's own
+ * mesh on the GPU path (SW's own depth-sort doesn't have this issue). */
+static float smoke_ndc_depth(float z, bool mayte)
+{
+    float ndcZ = (z - SCENE_GPU_NEAR) * (SCENE_GPU_FAR / (SCENE_GPU_FAR - SCENE_GPU_NEAR)) / z;
+    ndcZ -= 0.000002f;
+    if (mayte)
+        ndcZ -= MAYTE_FLAME_DEPTH_BIAS;
+    if (ndcZ < 0.0f) ndcZ = 0.0f;
+    return ndcZ;
+}
+
+/* One live particle of a car in front of the near plane: its CarSpray slot,
+ * camera-space centre and SW draw-order key. */
+typedef struct {
+    int   slot;
+    float vx, vy, camZ;
+    float key;
+} GRHWSmokeItem;
+
+/* Draw smoke/spray particles for a car using proper 3D perspective projection.
+ * In the SW path this is handled inside DisplayCarWithPose (car.c ~1762).
+ * In GPU mode DisplayCarWithPose does not run, so we call this separately. */
+void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
+                                   const GameRenderCarPose *pose)
+{
+    tCar *pCar = &Car[carIdx];
+    bool mayte = pCar->byCarDesignIdx == CAR_DESIGN_MAYTE;
+
+    /* The span game_render_hw_draw_car just recorded for this car's body in
+     * this view; used once. */
+    GRHWSmokeSpan span = { 0 };
+    if (r && carIdx >= 0 && carIdx < GAME_RENDER_HW_NUM_CARS) {
+        span = r->smokeSpan[carIdx];
+        r->smokeSpan[carIdx].valid = false;
+    }
+
+    int iMotionX = 0, iMotionY = 0, iMotionZ = 0;
+    if (pCar->nCurrChunk != -1 && !paused) {
+        iMotionX = pCar->iRollMotion;
+        iMotionY = pCar->iPitchMotion;
+        iMotionZ = pCar->iYawMotion;
+    }
+    int iRoll     = (pCar->iRollCameraOffset + iMotionX + pose->roll  + pCar->iRollDynamicOffset) & 0x3FFF;
+    int iYawAngle = ((int16)iMotionZ + pose->yaw)   & 0x3FFF;
+    int iPitch    = ((uint16)pCar->iPitchCameraOffset + (uint16)(int16)iMotionY
+                   + (uint16)pCar->iPitchDynamicOffset + (uint16)pose->pitch) & 0x3FFF;
+
+    float fRotMat00 = tcos[iYawAngle] * tcos[iPitch];
+    float fRotMat01 = tsin[iYawAngle] * tcos[iPitch];
+    float fRotMat02 = tsin[iPitch];
+    float fRotMat10 = (float)tcos[iYawAngle] * fRotMat02 * tsin[iRoll] - tsin[iYawAngle] * tcos[iRoll];
+    float fRotMat11 = -tsin[iYawAngle] * fRotMat02 * tcos[iRoll] + tcos[iYawAngle] * tsin[iRoll];
+    float fRotMat12 = tsin[iYawAngle] * fRotMat02 * tsin[iRoll] + tcos[iYawAngle] * tcos[iRoll];
+    float fRotMat20 = -(float)tcos[iYawAngle] * fRotMat02 * tcos[iRoll] - tsin[iYawAngle] * tsin[iRoll];
+    float fRotMat21 = -tsin[iRoll] * tcos[iPitch];
+    float fRotMat22 = (float)(tcos[iPitch] * tcos[iRoll]);
+
+    float fCarPosX = pose->position.fX;
+    float fCarPosY = pose->position.fY;
+    float fCarPosZ = pose->position.fZ;
+
+    int iCurrChunk = pCar->nCurrChunk;
+    float *pChunk = (iCurrChunk >= 0 && iCurrChunk < TRAK_LEN) ? (float *)&localdata[iCurrChunk] : NULL;
+
+    tCarSpray *pSprayArray = CarSpray[carIdx];
+
+    /* In split view game_render_quad_screen sends particles to the SW overlay,
+     * which needs SW pixel positions. Otherwise the corners are projected
+     * from camera space with the scene's own projection (as the name tags
+     * are), so particles stay on their car in "(native)" render scale, in the
+     * mirrors and with the FOV setting, where the SW pixel projection
+     * (winw/winh) differs from the GPU viewport. */
+    SceneRendererGPU *gpu = game_render_is_split_screen(g_pGameRenderer)
+                            ? NULL : game_render_get_gpu(g_pGameRenderer);
+    /* Camera units per final screen pixel at view depth 1: the SW pixel
+     * formula (VIEWDIST * x / z * scr_size / 64) inverted, as in the name tags.
+     * Multiplied by a view depth it turns a SW pixel size into a camera-space
+     * size at that depth. */
+    double pixToFv = (64.0 / (double)scr_size) / (double)VIEWDIST;
+
+    /* Camera-space centre of every live particle in front of the near plane,
+     * kept in draw order: back to front by SW's CarZOrder key (view depth,
+     * minus 32768 for explosions so they come last), as DisplayCarWithPose
+     * sorts them (carZcmp). Equal keys keep slot order. Particles write no
+     * depth on the GPU, so this order decides how one car's tiles overlap. */
+    GRHWSmokeItem items[32];
+    int itemCount = 0;
+    for (int i = 0; i < 32; i++) {
+        tCarSpray *p = &pSprayArray[i];
+        if (p->iLifeTime <= 0) continue;
+
+        float px = p->position.fX, py = p->position.fY, pz = p->position.fZ;
+
+        float wx = px * fRotMat00 + py * fRotMat10 + pz * fRotMat20 + fCarPosX;
+        float wy = px * fRotMat01 + py * fRotMat12 + pz * fRotMat11 + fCarPosY;
+        float wz = px * fRotMat02 + py * fRotMat21 + pz * fRotMat22 + fCarPosZ;
+
+        if (pChunk) {
+            float iwx = wx, iwy = wy, iwz = wz;
+            wx = (float)(pChunk[1] * iwy + pChunk[0] * iwx + pChunk[2] * iwz - pChunk[9]);
+            wy = pChunk[3] * iwx + pChunk[4] * iwy + pChunk[5] * iwz - pChunk[10];
+            wz = (float)(pChunk[6] * iwx + pChunk[7] * iwy + pChunk[8] * iwz - pChunk[11]);
+        }
+
+        float dx = wx - viewx, dy = wy - viewy, dz = wz - viewz;
+        float vx = (float)(dx * vk1 + dy * vk4 + dz * vk7);
+        float vy = (float)(dx * vk2 + dy * vk5 + dz * vk8);
+        float camZ = (float)(dx * vk3 + dy * vk6 + dz * vk9);
+        if (camZ <= SCENE_GPU_NEAR) continue;
+
+        GRHWSmokeItem item = { i, vx, vy, camZ,
+                               (uint8)p->iType == 2 ? camZ + -32768.0f : camZ };
+        int at = itemCount++;
+        while (at > 0 && items[at - 1].key < item.key) {
+            items[at] = items[at - 1];
+            at--;
+        }
+        items[at] = item;
+    }
+
+    for (int n = 0; n < itemCount; n++) {
+        tCarSpray *p = &pSprayArray[items[n].slot];
+        float px = p->position.fX, py = p->position.fY, pz = p->position.fZ;
+        float vx = items[n].vx, vy = items[n].vy, camZ = items[n].camZ;
+
+        float invZ = 1.0f / camZ;
+        int sx = hw_d2i((double)VIEWDIST * vx * invZ + xbase) * scr_size >> 6;
+        int sy = (scr_size * (199 - hw_d2i((double)VIEWDIST * vy * invZ + ybase))) >> 6;
+
+        float gndcZ = smoke_ndc_depth(smoke_test_depth(&span, camZ, (uint8)p->iType == 2), mayte);
+
+        float ndcX[4], ndcY[4];
+        if ((uint8)p->iType == 1) {
+            float vx2 = px + p->velocity.fX, vy2 = py + p->velocity.fY, vz2 = pz + p->velocity.fZ;
+            float wx2 = vx2 * fRotMat00 + vy2 * fRotMat10 + vz2 * fRotMat20 + fCarPosX;
+            float wy2 = vx2 * fRotMat01 + vy2 * fRotMat12 + vz2 * fRotMat11 + fCarPosY;
+            float wz2 = vx2 * fRotMat02 + vy2 * fRotMat21 + vz2 * fRotMat22 + fCarPosZ;
+            if (pChunk) {
+                float iwx = wx2, iwy = wy2, iwz = wz2;
+                wx2 = (float)(pChunk[1] * iwy + pChunk[0] * iwx + pChunk[2] * iwz - pChunk[9]);
+                wy2 = pChunk[3] * iwx + pChunk[4] * iwy + pChunk[5] * iwz - pChunk[10];
+                wz2 = (float)(pChunk[6] * iwx + pChunk[7] * iwy + pChunk[8] * iwz - pChunk[11]);
+            }
+            float dx2 = wx2 - viewx, dy2 = wy2 - viewy, dz2 = wz2 - viewz;
+            float svx = (float)(dx2 * vk1 + dy2 * vk4 + dz2 * vk7);
+            float svy = (float)(dx2 * vk2 + dy2 * vk5 + dz2 * vk8);
+            float camZ2 = (float)(dx2 * vk3 + dy2 * vk6 + dz2 * vk9);
+            float clamp2 = camZ2 < SCENE_GPU_NEAR ? SCENE_GPU_NEAR : camZ2;
+            float invZ2 = 1.0f / clamp2;
+
+            int iTemp = (scr_size * hw_d2i((double)VIEWDIST * p->fSize * invZ)) >> 6;
+            uint32 surf = p->iColor | SURFACE_FLAG_FLIP_BACKFACE;
+            if (!gpu) {
+                int sx2 = hw_d2i((double)VIEWDIST * svx * invZ2 + xbase) * scr_size >> 6;
+                int sy2 = (scr_size * (199 - hw_d2i((double)VIEWDIST * svy * invZ2 + ybase))) >> 6;
+                CarPol.iSurfaceType  = surf;
+                CarPol.uiNumVerts    = 4;
+                CarPol.vertices[0].x = sx2 + iTemp; CarPol.vertices[0].y = sy2;
+                CarPol.vertices[1].x = sx2 - iTemp; CarPol.vertices[1].y = sy2;
+                CarPol.vertices[2].x = sx  - iTemp; CarPol.vertices[2].y = sy;
+                CarPol.vertices[3].x = sx  + iTemp; CarPol.vertices[3].y = sy;
+                if ((surf & SURFACE_FLAG_APPLY_TEXTURE) == 0)
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
+                else
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+                continue;
+            }
+
+            /* Tail corners at clamp2, head corners at camZ. The half width is
+             * iTemp screen pixels at both ends, as in SW. */
+            double wTail = (double)iTemp * pixToFv * (double)clamp2;
+            double wHead = (double)iTemp * pixToFv * (double)camZ;
+            scene_render_gpu_project_to_ndc(gpu, (double)svx + wTail, svy, clamp2, &ndcX[0], &ndcY[0]);
+            scene_render_gpu_project_to_ndc(gpu, (double)svx - wTail, svy, clamp2, &ndcX[1], &ndcY[1]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx  - wHead, vy,  camZ,   &ndcX[2], &ndcY[2]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx  + wHead, vy,  camZ,   &ndcX[3], &ndcY[3]);
+
+            scene_render_gpu_set_particle_ndcz(gpu, gndcZ);
+            /* v0,v1 are at the tail (camZ2); v2,v3 are at the head (camZ).
+             * Supply per-vertex depth so the GPU interpolates Z across the quad
+             * instead of using the head's flat depth for the whole trail. */
+            if (camZ2 > SCENE_GPU_NEAR) {
+                float tailNdcZ = smoke_ndc_depth(smoke_test_depth(&span, camZ2, false), mayte);
+                const float ndcZv[4] = {tailNdcZ, tailNdcZ, gndcZ, gndcZ};
+                scene_render_gpu_set_particle_ndcz_pervertex(gpu, ndcZv);
+            }
+            queue_smoke_quad(gpu, (int)surf, ndcX, ndcY);
+        } else {
+            float proj = (double)VIEWDIST * p->fSize * invZ;
+            int iSize = hw_d2i(proj);
+            if (iSize <= 0 || iSize >= 100) continue;
+            int scSize = (scr_size * iSize) >> 6;
+            if (!gpu) {
+                CarPol.iSurfaceType  = p->iColor;
+                CarPol.uiNumVerts    = 4;
+                CarPol.vertices[0].x = sx + scSize; CarPol.vertices[0].y = sy - scSize;
+                CarPol.vertices[1].x = sx - scSize; CarPol.vertices[1].y = sy - scSize;
+                CarPol.vertices[2].x = sx - scSize; CarPol.vertices[2].y = sy + scSize;
+                CarPol.vertices[3].x = sx + scSize; CarPol.vertices[3].y = sy + scSize;
+                if ((CarPol.iSurfaceType & SURFACE_FLAG_APPLY_TEXTURE) == 0)
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
+                else
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+                continue;
+            }
+
+            /* Half size of scSize screen pixels, as in SW; screen up is +vy. */
+            double half = (double)scSize * pixToFv * (double)camZ;
+            scene_render_gpu_project_to_ndc(gpu, (double)vx + half, (double)vy + half, camZ, &ndcX[0], &ndcY[0]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx - half, (double)vy + half, camZ, &ndcX[1], &ndcY[1]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx - half, (double)vy - half, camZ, &ndcX[2], &ndcY[2]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx + half, (double)vy - half, camZ, &ndcX[3], &ndcY[3]);
+            scene_render_gpu_set_particle_ndcz(gpu, gndcZ);
+            queue_smoke_quad(gpu, p->iColor, ndcX, ndcY);
+        }
+    }
+}
+
 
 void game_render_hw_draw_fps_overlay(void)
 {
