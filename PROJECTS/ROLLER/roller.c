@@ -14,6 +14,7 @@
 #include "moving.h"
 #include "phone_ui.h"
 #include "debug_overlay.h"
+#include "car_light_masks.h"   /* CAR_LIGHT_IDLE_SCALE, CAR_LIGHT_LIT_BOOST */
 #include "snapshot.h"
 #include "rollercd.h"
 #include "view.h"
@@ -158,6 +159,10 @@ bool  g_bWireframe       = false;
 int   g_iCullMode        = 0;
 int   g_iCRTFilterMode   = 0;
 bool  g_bSignsOnTop      = false;
+bool  g_bBrakeLights     = false;
+bool  g_bHazardLights    = false;
+float g_fBrakeLightIdleDim = CAR_LIGHT_IDLE_SCALE;
+float g_fBrakeLightBoost   = CAR_LIGHT_LIT_BOOST;
 bool  g_bSurfaceDebugViz = false;
 bool  g_bSurfaceLog      = false;
 int   g_iSurfaceLogId    = -2;
@@ -165,6 +170,7 @@ bool  g_bRenderStatsLog  = false;
 bool  g_bPickTextures     = false;
 bool  g_bPickTexturesPNG  = false;
 bool  g_bRenderNative     = false;
+bool  g_bHudEdges         = false;
 bool  g_pendingClickQuery = false;
 float g_clickQueryNX      = 0.0f;
 float g_clickQueryNY      = 0.0f;

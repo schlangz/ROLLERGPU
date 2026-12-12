@@ -47,10 +47,13 @@ KEEP|PROJECTS/ROLLER/scene_render_gpu_uv.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_quads.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_particles.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_passes.c
+KEEP|PROJECTS/ROLLER/scene_render_gpu_hud_panel.c
 KEEP|PROJECTS/ROLLER/scene_render_software.c
 KEEP|PROJECTS/ROLLER/game_render.c
 KEEP|PROJECTS/ROLLER/game_render_hardware.c
 KEEP|PROJECTS/ROLLER/car_mesh_gpu.c
+KEEP|PROJECTS/ROLLER/car_light_masks.c
+KEEP|PROJECTS/ROLLER/car_lights.c
 KEEP|PROJECTS/ROLLER/game_render_software.c
 KEEP|PROJECTS/ROLLER/drawtrk3.c
 KEEP|PROJECTS/ROLLER/crt_filter.c
